@@ -47,7 +47,7 @@ const config = {
   },
 
   site: {
-    url: process.env.TARGET_URL || '',
+    url: process.env.TARGET_URL || 'https://basher.sa/login',
     username: process.env.SITE_USERNAME || '',
     password: process.env.SITE_PASSWORD || '',
   },

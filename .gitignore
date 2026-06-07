@@ -19,6 +19,9 @@ reports/
 # ملف الطلبات الفعلي (قد يحتوي بيانات)
 requests.txt
 
+# ناتج فاحص المحددات
+inspect-output.txt
+
 # السجلات
 logs/
 *.log

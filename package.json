@@ -9,6 +9,7 @@
     "login": "node src/index.js --login-only",
     "test:parser": "node scripts/test-parser.js",
     "test:request": "node scripts/test-request.js",
+    "inspect": "node scripts/inspect.js",
     "postinstall": "playwright install chromium"
   },
   "keywords": [
