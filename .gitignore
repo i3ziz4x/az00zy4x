@@ -16,6 +16,9 @@ storageState.json
 reports/
 *.pdf
 
+# ملف الطلبات الفعلي (قد يحتوي بيانات)
+requests.txt
+
 # السجلات
 logs/
 *.log

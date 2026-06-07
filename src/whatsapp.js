@@ -8,9 +8,10 @@ const log = require('./logger');
 /**
  * غلاف حول عميل whatsapp-web.js يوفّر:
  *  - تسجيل الدخول عبر QR مع حفظ الجلسة (LocalAuth).
- *  - تحديد المجموعة المستهدفة.
- *  - إرسال رسائل وملفات للمجموعة.
- *  - التقاط رمز OTP من رسالة قادمة من الشخص المخوّل.
+ *  - تحديد مجموعة قراءة الطلبات (المصدر) ومحادثة إرسال المخرجات (وجهة منفصلة).
+ *  - إرسال رسائل/ملفات لمحادثة المخرجات.
+ *  - التقاط رمز OTP (في وضع الدخول التلقائي).
+ *  - انتظار أمر بدء المعالجة (في وضع الدخول اليدوي).
  *  - استقبال رسائل المجموعة عبر دالة رد (callback).
  */
 class WhatsAppBot {
@@ -28,9 +29,11 @@ class WhatsAppBot {
       },
     });
 
-    this.targetChat = null;
-    this._otpResolver = null; // دالة لحل وعد انتظار الـ OTP
-    this._messageHandlers = []; // مستمعو رسائل المجموعة
+    this.sourceChat = null; // مجموعة قراءة الطلبات
+    this.resultsChat = null; // محادثة إرسال المخرجات
+    this._otpResolver = null;
+    this._commandResolver = null; // { command, resolve }
+    this._messageHandlers = [];
     this._ready = false;
 
     this._bindEvents();
@@ -43,35 +46,44 @@ class WhatsAppBot {
     });
 
     this.client.on('authenticated', () => log.success('تم توثيق الواتساب بنجاح.'));
-
-    this.client.on('auth_failure', (msg) =>
-      log.error('فشل توثيق الواتساب:', msg)
-    );
-
-    this.client.on('disconnected', (reason) =>
-      log.warn('انقطع اتصال الواتساب:', reason)
-    );
-
+    this.client.on('auth_failure', (msg) => log.error('فشل توثيق الواتساب:', msg));
+    this.client.on('disconnected', (reason) => log.warn('انقطع اتصال الواتساب:', reason));
     this.client.on('ready', () => {
       this._ready = true;
       log.success('عميل الواتساب جاهز.');
     });
-
     this.client.on('message', (message) => this._onMessage(message));
+    // التقاط رسائلك أنت أيضاً (للأوامر من محادثتك مع نفسك / المخرجات).
+    this.client.on('message_create', (message) => {
+      if (message.fromMe) this._onMessage(message, true);
+    });
   }
 
-  async _onMessage(message) {
+  async _onMessage(message, fromMe = false) {
     try {
       const chat = await message.getChat();
+      const chatId = chat.id._serialized;
 
-      // التقاط رمز OTP إذا كنا ننتظره (من رسالة خاصة أو من المجموعة).
-      if (this._otpResolver) {
+      // أمر بدء المعالجة (يُكتب في محادثة المخرجات).
+      if (this._commandResolver) {
+        const body = (message.body || '').trim();
+        const inResults =
+          this.resultsChat && chatId === this.resultsChat.id._serialized;
+        if (inResults && body === this._commandResolver.command) {
+          const resolve = this._commandResolver.resolve;
+          this._commandResolver = null;
+          resolve();
+          return;
+        }
+      }
+
+      // التقاط رمز OTP (وضع الدخول التلقائي).
+      if (this._otpResolver && !fromMe) {
         const contact = await message.getContact();
         const senderNumber = (contact.number || '').replace(/\D/g, '');
         const authorized =
           !config.whatsapp.otpAuthorizedNumber ||
           senderNumber.endsWith(config.whatsapp.otpAuthorizedNumber);
-
         const otp = this._extractOtp(message.body);
         if (authorized && otp) {
           log.info('تم استلام رمز OTP من المستخدم.');
@@ -82,45 +94,37 @@ class WhatsAppBot {
         }
       }
 
-      // تمرير رسائل المجموعة المستهدفة للمستمعين.
+      // تمرير رسائل مجموعة المصدر للمستمعين.
       if (
-        this.targetChat &&
-        chat.id._serialized === this.targetChat.id._serialized
+        !fromMe &&
+        this.sourceChat &&
+        chatId === this.sourceChat.id._serialized
       ) {
-        for (const handler of this._messageHandlers) {
-          handler(message);
-        }
+        for (const handler of this._messageHandlers) handler(message);
       }
     } catch (err) {
       log.error('خطأ أثناء معالجة رسالة واردة:', err.message);
     }
   }
 
-  /**
-   * استخراج رمز OTP من نص الرسالة (تسلسل من 4 إلى 8 أرقام).
-   */
   _extractOtp(body) {
     if (!body) return null;
     const match = String(body).match(/\b(\d{4,8})\b/);
     return match ? match[1] : null;
   }
 
-  /**
-   * تهيئة العميل والانتظار حتى يصبح جاهزاً.
-   */
   async initialize() {
     log.info('جارٍ تهيئة عميل الواتساب...');
     await this.client.initialize();
-    // الانتظار حتى الحدث ready.
     if (!this._ready) {
       await new Promise((resolve) => this.client.once('ready', resolve));
     }
   }
 
   /**
-   * تحديد المجموعة المستهدفة بالاسم.
+   * تحديد مجموعة المصدر بالاسم (لقراءة الطلبات).
    */
-  async resolveTargetGroup() {
+  async resolveSourceGroup() {
     const chats = await this.client.getChats();
     const group = chats.find(
       (c) => c.isGroup && c.name === config.whatsapp.groupName
@@ -128,61 +132,118 @@ class WhatsAppBot {
     if (!group) {
       throw new Error(
         `لم يتم العثور على مجموعة باسم "${config.whatsapp.groupName}". ` +
-          'تأكد من أن البوت عضو في المجموعة ومن صحة الاسم في .env'
+          'تأكد من أن البوت عضو فيها ومن صحة الاسم في .env'
       );
     }
-    this.targetChat = group;
-    log.success(`تم العثور على المجموعة المستهدفة: ${group.name}`);
+    this.sourceChat = group;
+    log.success(`مجموعة المصدر: ${group.name}`);
     return group;
   }
 
   /**
-   * تسجيل دالة لاستقبال رسائل المجموعة.
-   * @param {(message: import('whatsapp-web.js').Message) => void} handler
+   * تحديد محادثة المخرجات (وجهة إرسال التقارير).
+   * - فارغ: محادثتك مع نفسك (الرسائل المحفوظة).
+   * - رقم: محادثة خاصة مع هذا الرقم.
+   * - غير ذلك: محادثة/مجموعة بهذا الاسم.
    */
+  async resolveResultsChat() {
+    const target = config.whatsapp.resultsChat;
+
+    if (!target) {
+      // محادثة المستخدم مع نفسه.
+      const me = this.client.info.wid._serialized;
+      this.resultsChat = await this.client.getChatById(me);
+      log.success('محادثة المخرجات: (محادثتك مع نفسك)');
+      return this.resultsChat;
+    }
+
+    const digits = target.replace(/\D/g, '');
+    if (digits && digits === target.replace(/[\s+]/g, '')) {
+      // رقم هاتف.
+      const numberId = await this.client.getNumberId(digits);
+      if (!numberId) {
+        throw new Error(`الرقم ${target} غير مسجّل في الواتساب.`);
+      }
+      this.resultsChat = await this.client.getChatById(numberId._serialized);
+      log.success(`محادثة المخرجات: ${target}`);
+      return this.resultsChat;
+    }
+
+    // بالاسم.
+    const chats = await this.client.getChats();
+    const chat = chats.find((c) => c.name === target);
+    if (!chat) throw new Error(`لم يتم العثور على محادثة باسم "${target}".`);
+    this.resultsChat = chat;
+    log.success(`محادثة المخرجات: ${chat.name}`);
+    return chat;
+  }
+
   onGroupMessage(handler) {
     this._messageHandlers.push(handler);
   }
 
   /**
-   * إرسال رسالة نصية للمجموعة المستهدفة.
+   * جلب نصوص آخر الرسائل من مجموعة المصدر (لتجميع طلبات اليوم دفعةً واحدة).
+   * @param {number} limit عدد الرسائل
+   * @returns {Promise<string[]>}
    */
-  async sendText(text) {
-    if (!this.targetChat) throw new Error('المجموعة المستهدفة غير محددة.');
-    await this.client.sendMessage(this.targetChat.id._serialized, text);
+  async getRecentSourceMessages(limit = 100) {
+    if (!this.sourceChat) return [];
+    const messages = await this.sourceChat.fetchMessages({ limit });
+    return messages
+      .filter((m) => !m.fromMe && m.body)
+      .map((m) => m.body);
   }
 
-  /**
-   * إرسال ملف (PDF/صورة) للمجموعة المستهدفة.
-   * @param {string} filePath مسار الملف
-   * @param {string} [caption] تعليق مرفق
-   */
-  async sendFile(filePath, caption = '') {
-    if (!this.targetChat) throw new Error('المجموعة المستهدفة غير محددة.');
+  /** إرسال نص لمحادثة المخرجات. */
+  async sendResult(text) {
+    if (!this.resultsChat) throw new Error('محادثة المخرجات غير محددة.');
+    await this.client.sendMessage(this.resultsChat.id._serialized, text);
+  }
+
+  /** إرسال ملف (PDF/صورة) لمحادثة المخرجات. */
+  async sendResultFile(filePath, caption = '') {
+    if (!this.resultsChat) throw new Error('محادثة المخرجات غير محددة.');
     const media = MessageMedia.fromFilePath(filePath);
-    await this.client.sendMessage(this.targetChat.id._serialized, media, {
+    await this.client.sendMessage(this.resultsChat.id._serialized, media, {
       caption,
     });
   }
 
   /**
-   * طلب رمز OTP من المستخدم والانتظار حتى يرسله في الواتساب.
-   * @param {number} timeoutMs مهلة الانتظار بالمللي ثانية
-   * @returns {Promise<string>} رمز OTP
+   * انتظار أمر بدء المعالجة من محادثة المخرجات (للدخول اليدوي).
+   * @param {string} command الأمر المتوقع
+   * @param {number} timeoutMs المهلة
+   */
+  async waitForCommand(command, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this._commandResolver = null;
+        reject(new Error('انتهت مهلة انتظار أمر البدء.'));
+      }, timeoutMs);
+      this._commandResolver = {
+        command,
+        resolve: () => {
+          clearTimeout(timer);
+          resolve();
+        },
+      };
+    });
+  }
+
+  /**
+   * طلب رمز OTP من المستخدم والانتظار حتى يرسله (وضع الدخول التلقائي).
    */
   async requestOtp(timeoutMs) {
-    await this.sendText(
+    await this.sendResult(
       '🔐 يتطلب الموقع رمز تحقق (OTP).\n' +
-        'الرجاء إرسال الرمز في هذه المجموعة الآن (4 إلى 8 أرقام).'
+        'الرجاء إرسال الرمز هنا الآن (4 إلى 8 أرقام).'
     );
-
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this._otpResolver = null;
         reject(new Error('انتهت مهلة انتظار رمز OTP.'));
       }, timeoutMs);
-
-      // يُستدعى من معالج الرسائل عند التقاط الرمز.
       this._otpResolver = (value) => {
         clearTimeout(timer);
         resolve(value);

@@ -1,81 +1,128 @@
 'use strict';
 
+const fs = require('fs');
 const { config, validateConfig } = require('./config');
 const { WhatsAppBot } = require('./whatsapp');
 const { WebAutomation } = require('./webAutomation');
-const { parsePlates } = require('./plateParser');
+const { parseRequest, parseRequests } = require('./requestParser');
 const { randomDelay } = require('./utils');
 const log = require('./logger');
 
 const LOGIN_ONLY = process.argv.includes('--login-only');
 
-let isProcessing = false; // قفل لمنع تشغيل دورتين في آن واحد
+/**
+ * تجميع الطلبات من المصادر المفعّلة (ملف و/أو واتساب) مع إزالة التكرار.
+ * @param {WhatsAppBot} bot
+ * @returns {Promise<object[]>}
+ */
+async function collectRequests(bot) {
+  const all = [];
+
+  // من الملف.
+  if (config.modes.input === 'file' || config.modes.input === 'both') {
+    if (fs.existsSync(config.file.requestsPath)) {
+      const text = fs.readFileSync(config.file.requestsPath, 'utf8');
+      const fromFile = parseRequests(text);
+      log.info(`طلبات من الملف: ${fromFile.length}`);
+      all.push(...fromFile);
+    } else {
+      log.warn(`ملف الطلبات غير موجود: ${config.file.requestsPath}`);
+    }
+  }
+
+  // من الواتساب (آخر رسائل المجموعة).
+  if (config.modes.input === 'whatsapp' || config.modes.input === 'both') {
+    const bodies = await bot.getRecentSourceMessages(100);
+    let count = 0;
+    for (const body of bodies) {
+      const req = parseRequest(body);
+      if (req) {
+        all.push(req);
+        count++;
+      }
+    }
+    log.info(`طلبات من الواتساب: ${count}`);
+  }
+
+  // إزالة التكرار (نفس اللوحة + نوع الاستعلام + التواريخ).
+  const seen = new Set();
+  const unique = [];
+  for (const r of all) {
+    const key = `${r.normalized}|${r.queryType}|${r.fromDate || ''}|${r.toDate || ''}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(r);
+    }
+  }
+  return unique;
+}
 
 /**
- * معالجة دفعة لوحات: تسجيل الدخول، استخراج التقارير، إرسالها، ثم الملخص.
- * @param {WhatsAppBot} bot
- * @param {Array} plates
+ * معالجة دفعة الطلبات: استخراج كل التقارير وإرسالها لمحادثة المخرجات.
  */
-async function processPlates(bot, plates) {
-  if (isProcessing) {
-    log.warn('هناك دورة معالجة جارية بالفعل، تم تجاهل الطلب الجديد.');
-    await bot.sendText('⏳ هناك عملية فحص جارية حالياً، الرجاء الانتظار حتى تكتمل.');
-    return;
-  }
-  isProcessing = true;
-
+async function processRequests(bot, requests) {
   const web = new WebAutomation();
   const succeeded = [];
   const failed = [];
+  let totalFiles = 0;
 
   try {
-    await bot.sendText(
-      `📋 تم استلام ${plates.length} لوحة. جارٍ بدء استخراج التقارير...`
-    );
-
     await web.launch();
-    await web.login(() => bot.requestOtp(config.general.otpWaitMs));
 
-    for (let i = 0; i < plates.length; i++) {
-      const plate = plates[i];
-      const label = plate.normalized;
-      log.info(`(${i + 1}/${plates.length}) معالجة اللوحة: ${label}`);
+    // تسجيل الدخول حسب الوضع.
+    if (config.modes.login === 'manual') {
+      await bot.sendResult(
+        '🌐 تم فتح المتصفح. سجّل الدخول للموقع وأدخل رمز OTP يدوياً،\n' +
+          `ثم أرسل هنا كلمة «${config.general.startCommand}» لبدء استخراج التقارير.`
+      );
+      await web.manualLogin(() =>
+        bot.waitForCommand(config.general.startCommand, config.general.manualLoginWaitMs)
+      );
+    } else {
+      await web.autoLogin(() => bot.requestOtp(config.general.otpWaitMs));
+    }
+
+    await bot.sendResult(`📋 بدء معالجة ${requests.length} استعلام...`);
+
+    for (let i = 0; i < requests.length; i++) {
+      const req = requests[i];
+      log.info(`(${i + 1}/${requests.length}) معالجة: ${req.normalized} [${req.queryType}]`);
 
       try {
-        const filePath = await web.fetchReport(plate);
-        await bot.sendFile(filePath, `✅ تقرير اللوحة: ${plate.raw}`);
-        succeeded.push(label);
-        log.success(`تم استخراج وإرسال تقرير اللوحة ${label}`);
+        const { files, accidents } = await web.fetchReports(req);
+        for (const filePath of files) {
+          await bot.sendResultFile(filePath, `🚗 ${req.plate}`);
+        }
+        totalFiles += files.length;
+        succeeded.push({ plate: req.normalized, accidents, files: files.length });
+        log.success(`اللوحة ${req.normalized}: ${files.length} ملف (${accidents} حادث).`);
       } catch (err) {
-        failed.push({ plate: label, reason: err.message });
-        log.error(`فشل استخراج تقرير اللوحة ${label}: ${err.message}`);
+        failed.push({ plate: req.normalized, reason: err.message });
+        log.error(`فشل اللوحة ${req.normalized}: ${err.message}`);
       }
 
-      // فترة انتظار عشوائية بين اللوحات لتجنب الحظر (Rate Limiting).
-      if (i < plates.length - 1) {
+      if (i < requests.length - 1) {
         await randomDelay(config.general.delayMinMs, config.general.delayMaxMs);
       }
     }
 
-    // رسالة الملخص النهائية.
-    let summary = `🏁 تم الانتهاء من فحص جميع السيارات.\n`;
-    summary += `✅ ناجحة: ${succeeded.length}\n`;
+    // رسالة الملخص.
+    let summary = '🏁 تم الانتهاء من المعالجة.\n';
+    summary += `✅ ناجحة: ${succeeded.length} (${totalFiles} ملف)\n`;
     summary += `❌ فاشلة: ${failed.length}\n`;
     if (failed.length > 0) {
-      summary += '\nاللوحات التي فشل استخراجها:\n';
+      summary += '\nاللوحات التي فشلت:\n';
       summary += failed.map((f) => `• ${f.plate} — ${f.reason}`).join('\n');
     } else {
-      summary += '\nتم الانتهاء من فحص جميع السيارات بنجاح. 🎉';
+      summary += '\nتم استخراج جميع التقارير بنجاح. 🎉';
     }
-    await bot.sendText(summary);
+    summary += '\n\nراجع التقارير ثم حوّلها للمجموعة يدوياً.';
+    await bot.sendResult(summary);
   } catch (err) {
     log.error('خطأ عام أثناء المعالجة:', err.message);
-    await bot
-      .sendText(`⚠️ حدث خطأ عام أوقف العملية: ${err.message}`)
-      .catch(() => {});
+    await bot.sendResult(`⚠️ حدث خطأ أوقف العملية: ${err.message}`).catch(() => {});
   } finally {
     await web.close();
-    isProcessing = false;
   }
 }
 
@@ -90,36 +137,44 @@ async function main() {
 
   const bot = new WhatsAppBot();
   await bot.initialize();
-  await bot.resolveTargetGroup();
+
+  if (config.modes.input !== 'file') {
+    await bot.resolveSourceGroup();
+  }
+  await bot.resolveResultsChat();
 
   if (LOGIN_ONLY) {
     log.success('تم تسجيل الدخول للواتساب بنجاح. (وضع تسجيل الدخول فقط)');
-    log.info('يمكنك الآن تشغيل البوت عبر: npm start');
     await bot.destroy();
     process.exit(0);
   }
 
-  await bot.sendText(
-    '🤖 بوت تقارير السيارات يعمل الآن.\n' +
-      'أرسل قائمة لوحات السيارات (لوحة في كل سطر) لبدء استخراج التقارير.'
+  log.info(
+    `الأوضاع → المصدر: ${config.modes.input} | الدخول: ${config.modes.login}`
   );
 
-  // الاستماع لرسائل المجموعة وبدء المعالجة عند استلام لوحات.
-  bot.onGroupMessage(async (message) => {
-    if (message.fromMe) return; // تجاهل رسائل البوت نفسه
-    const plates = parsePlates(message.body);
-    if (plates.length === 0) return; // لا توجد لوحات في الرسالة
+  // تجميع طلبات اليوم ثم معالجتها دفعةً واحدة.
+  const requests = await collectRequests(bot);
+  if (requests.length === 0) {
+    const msg =
+      'لم يتم العثور على أي طلبات استعلام صالحة. ' +
+      (config.modes.input !== 'whatsapp'
+        ? `تأكد من ملف الطلبات: ${config.file.requestsPath}`
+        : 'تأكد من رسائل المجموعة.');
+    log.warn(msg);
+    await bot.sendResult('⚠️ ' + msg);
+    await bot.destroy();
+    process.exit(0);
+  }
 
-    log.info(`تم اكتشاف ${plates.length} لوحة في رسالة جديدة.`);
-    await processPlates(bot, plates);
-  });
+  log.success(`إجمالي الطلبات للمعالجة: ${requests.length}`);
+  await processRequests(bot, requests);
 
-  log.success(
-    `البوت يستمع الآن لمجموعة "${config.whatsapp.groupName}". في انتظار قائمة اللوحات...`
-  );
+  log.success('انتهى التشغيل.');
+  await bot.destroy();
+  process.exit(0);
 }
 
-// إيقاف نظيف عند الإغلاق.
 process.on('SIGINT', () => {
   log.info('تم استلام إشارة الإيقاف. وداعاً.');
   process.exit(0);
