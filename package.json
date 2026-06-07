@@ -1,0 +1,32 @@
+{
+  "name": "whatsapp-vehicle-reports",
+  "version": "1.0.0",
+  "description": "أتمتة استخراج تقارير السيارات من الويب عبر الواتساب (WhatsApp to Web Automation)",
+  "main": "src/index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node src/index.js",
+    "login": "node src/index.js --login-only",
+    "test:parser": "node scripts/test-parser.js",
+    "postinstall": "playwright install chromium"
+  },
+  "keywords": [
+    "whatsapp",
+    "automation",
+    "playwright",
+    "vehicle-reports",
+    "bot"
+  ],
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "dayjs": "^1.11.10",
+    "dotenv": "^16.4.5",
+    "playwright": "^1.44.0",
+    "qrcode-terminal": "^0.12.0",
+    "whatsapp-web.js": "^1.23.0"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

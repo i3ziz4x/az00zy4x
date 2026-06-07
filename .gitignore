@@ -1,0 +1,25 @@
+# التبعيات
+node_modules/
+
+# متغيرات البيئة (تحتوي على بيانات حساسة)
+.env
+
+# جلسة الواتساب المحفوظة
+.wwebjs_auth/
+.wwebjs_cache/
+
+# جلسة المتصفح المحفوظة (Playwright storage state)
+.browser-session/
+storageState.json
+
+# التقارير المحمّلة
+reports/
+*.pdf
+
+# السجلات
+logs/
+*.log
+
+# نظام التشغيل
+.DS_Store
+Thumbs.db
